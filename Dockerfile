@@ -25,6 +25,16 @@ RUN if [ "$INSTALL_DDTRACE" = "true" ]; then \
       pip3 install --no-cache-dir ddtrace; \
     fi
 
+# Optional: OpenTelemetry tracing (enabled via OTEL_TRACING_ENABLED=true at runtime).
+# Parallel to ddtrace — deployer picks one at runtime; both can be installed.
+ARG INSTALL_OTEL=false
+RUN if [ "$INSTALL_OTEL" = "true" ]; then \
+      pip3 install --no-cache-dir \
+        'opentelemetry-api>=1.27,<2' \
+        'opentelemetry-sdk>=1.27,<2' \
+        'opentelemetry-exporter-otlp-proto-http>=1.27,<2'; \
+    fi
+
 # Work dir for our scripts/config
 RUN mkdir -p /opt/mx-box /mail/incoming && \
     chmod 750 /mail/incoming

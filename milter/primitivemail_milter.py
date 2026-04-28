@@ -235,20 +235,199 @@ def record_metrics(fn):
         except Exception:
             pass
 
-# Datadog APM tracing (optional — install ddtrace and set DATADOG_TRACING_ENABLED=true)
+# APM tracing — two parallel options, deployer picks one at runtime:
+#   DATADOG_TRACING_ENABLED=true → native ddtrace (requires ddtrace installed)
+#   OTEL_TRACING_ENABLED=true    → OpenTelemetry SDK with OTLP/HTTP exporter
+#                                  (requires opentelemetry-{api,sdk,exporter-otlp-proto-http})
+#
+# Don't set both. ddtrace takes precedence if both are true. The rest of the
+# module talks to one fixed surface — `tracer.trace(name, service=, resource=)`,
+# `span.set_tag/set_metric/finish`, `HTTPPropagator.inject(span.context, headers)`
+# — so an OTel shim emulates that surface to keep call sites unchanged.
 TRACING_ENABLED = False
+TRACING_PROVIDER = None  # 'datadog' | 'otel' | None
 tracer = None
 HTTPPropagator = None
-try:
-    if os.environ.get('DATADOG_TRACING_ENABLED', '').lower() == 'true':
+
+_DD_WANTED = os.environ.get('DATADOG_TRACING_ENABLED', '').lower() == 'true'
+_OTEL_WANTED = os.environ.get('OTEL_TRACING_ENABLED', '').lower() == 'true'
+_TRACING_WANTED = _DD_WANTED or _OTEL_WANTED
+
+if _DD_WANTED:
+    try:
         from ddtrace import tracer as _tracer
         from ddtrace.propagation.http import HTTPPropagator as _HTTPPropagator
         tracer = _tracer
         HTTPPropagator = _HTTPPropagator
         TRACING_ENABLED = True
-except ImportError:
-    pass
-_TRACING_WANTED = os.environ.get('DATADOG_TRACING_ENABLED', '').lower() == 'true'
+        TRACING_PROVIDER = 'datadog'
+    except ImportError:
+        pass
+
+if not TRACING_ENABLED and _OTEL_WANTED:
+    try:
+        from opentelemetry import trace as _otel_trace
+        from opentelemetry.trace import Status as _OtelStatus, StatusCode as _OtelStatusCode, SpanKind as _OtelSpanKind
+        import atexit as _otel_atexit
+        from opentelemetry import context as _otel_context
+        from opentelemetry.sdk.trace import TracerProvider as _OtelTracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor as _OtelBatchSpanProcessor
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter as _OtelOTLPSpanExporter
+        from opentelemetry.propagate import inject as _otel_inject
+
+        _otel_provider = _OtelTracerProvider()
+        _otel_provider.add_span_processor(_OtelBatchSpanProcessor(_OtelOTLPSpanExporter()))
+        _otel_trace.set_tracer_provider(_otel_provider)
+        _otel_tracer = _otel_trace.get_tracer('primitivemail-milter')
+
+        # BatchSpanProcessor exports on a daemon thread; without an explicit
+        # flush at exit, spans buffered in the last export window are dropped
+        # on every container stop. provider.shutdown() force-flushes then
+        # tears down all registered processors.
+        #
+        # atexit covers normal interpreter shutdown but Python's default
+        # SIGTERM handler (which is what `docker stop` delivers) terminates
+        # without running atexit hooks. The SIGTERM/SIGINT chain installer
+        # below is invoked from main() after pymilter's lifecycle is wired,
+        # so we capture and chain to whatever handler that wiring set —
+        # avoids losing flushes if pymilter/libmilter installs its own.
+        _otel_atexit.register(_otel_provider.shutdown)
+
+        def _install_otel_shutdown_signals():
+            for _sig in (signal.SIGTERM, signal.SIGINT):
+                _prev = signal.getsignal(_sig)
+
+                # Factory captures _prev per-signal so the closure isn't
+                # rebound on the next loop iteration.
+                def _make_handler(prev_handler):
+                    def _handler(signum, frame):
+                        try:
+                            _otel_provider.shutdown()
+                        except Exception:
+                            pass
+                        if callable(prev_handler):
+                            prev_handler(signum, frame)
+                        elif prev_handler == signal.SIG_DFL:
+                            signal.signal(signum, signal.SIG_DFL)
+                            os.kill(os.getpid(), signum)
+                        # SIG_IGN: nothing to do — caller asked us to ignore.
+
+                    return _handler
+
+                signal.signal(_sig, _make_handler(_prev))
+
+        class _OtelSpanShim:
+            """ddtrace-shaped wrapper around an OTel span.
+
+            ddtrace's tracer.trace() makes the new span active so child spans
+            inherit it as parent. OTel's start_span() doesn't — we attach the
+            context on creation and detach on finish() to preserve LIFO
+            parent/child relationships across helpers in this file.
+
+            Status emission is deferred to finish(): OTel's set_status locks
+            the status after the first non-UNSET call, so the ddtrace pattern
+            of `set_tag('error', True)` then `set_tag('error.message', msg)`
+            would silently drop the description if both were emitted eagerly.
+            Caching both fields and emitting once at end avoids that.
+            """
+            __slots__ = ('_span', '_ctx_token', 'context', '_error_flag', '_error_msg')
+
+            def __init__(self, span, ctx_token):
+                self._span = span
+                self._ctx_token = ctx_token
+                self.context = _otel_trace.set_span_in_context(span)
+                self._error_flag = False
+                self._error_msg = None
+
+            def set_tag(self, key, value):
+                if value is None:
+                    return
+                # ddtrace marks a span as failed via set_tag('error', True);
+                # OTel needs an explicit set_status(StatusCode.ERROR) for
+                # backends (Tempo, Jaeger, Honeycomb) to render the span as
+                # errored. Cache here, emit in finish() — see class docstring.
+                if key == 'error':
+                    if value:
+                        self._error_flag = True
+                    return
+                if key == 'error.message' and value:
+                    msg = str(value)
+                    self._error_msg = msg
+                    # Keep the raw attribute too for queries that filter on it.
+                    self._span.set_attribute(key, msg)
+                    return
+                if not isinstance(value, (str, bool, int, float)):
+                    value = str(value)
+                self._span.set_attribute(key, value)
+
+            def set_metric(self, key, value):
+                if value is None:
+                    return
+                self._span.set_attribute(key, value)
+
+            @property
+            def resource(self):
+                return None
+
+            @resource.setter
+            def resource(self, value):
+                if value is not None:
+                    self._span.set_attribute('resource.name', value)
+
+            def finish(self):
+                # Emit error status once, with whatever components arrived.
+                if self._error_flag:
+                    if self._error_msg:
+                        self._span.set_status(_OtelStatus(_OtelStatusCode.ERROR, self._error_msg))
+                    else:
+                        self._span.set_status(_OtelStatus(_OtelStatusCode.ERROR))
+                self._span.end()
+                if self._ctx_token is not None:
+                    try:
+                        _otel_context.detach(self._ctx_token)
+                    except Exception:
+                        pass
+                    self._ctx_token = None
+
+        # Heuristic mapping from span name to SpanKind. The ddtrace-shaped
+        # tracer.trace() API has no kind arg, so we infer from the span's
+        # operation name to keep call sites unchanged. Outbound calls
+        # (storage upload, webhook call) get CLIENT; the inbound SMTP
+        # transaction handler gets SERVER; everything else stays INTERNAL.
+        _OTEL_KIND_BY_NAME = {
+            'milter.process_email':  _OtelSpanKind.SERVER,
+            'milter.storage_upload': _OtelSpanKind.CLIENT,
+            'milter.webhook_call':   _OtelSpanKind.CLIENT,
+        }
+
+        class _OtelTracerShim:
+            def trace(self, name, service=None, resource=None):
+                # `service` arg is kept in the signature for ddtrace API
+                # parity but intentionally ignored — service.name belongs on
+                # the OTel Resource (set process-wide via OTEL_SERVICE_NAME),
+                # not as a per-span attribute. Setting it per-span is at
+                # best redundant and at worst confuses backends that key
+                # service identity off the Resource.
+                _ = service
+                kind = _OTEL_KIND_BY_NAME.get(name, _OtelSpanKind.INTERNAL)
+                span = _otel_tracer.start_span(name, kind=kind)
+                if resource:
+                    span.set_attribute('resource.name', resource)
+                ctx = _otel_trace.set_span_in_context(span)
+                token = _otel_context.attach(ctx)
+                return _OtelSpanShim(span, token)
+
+        class _OtelHTTPPropagatorShim:
+            @staticmethod
+            def inject(context, headers):
+                _otel_inject(headers, context=context)
+
+        tracer = _OtelTracerShim()
+        HTTPPropagator = _OtelHTTPPropagatorShim()
+        TRACING_ENABLED = True
+        TRACING_PROVIDER = 'otel'
+    except ImportError:
+        pass
 
 # Configure logging
 handlers = [logging.StreamHandler(sys.stderr)]
@@ -431,10 +610,25 @@ def _reset_outbound_http_clients():
     _s3_client = None
 
 # Deferred tracing log (after basicConfig so the message is visible)
-if TRACING_ENABLED:
-    logger.info("Datadog APM tracing enabled")
-elif _TRACING_WANTED:
+if TRACING_ENABLED and TRACING_PROVIDER == 'datadog':
+    logger.info("APM tracing enabled (provider=datadog/ddtrace)")
+    if _OTEL_WANTED:
+        logger.warning("Both DATADOG_TRACING_ENABLED and OTEL_TRACING_ENABLED set; "
+                       "ddtrace took precedence — OTel SDK not initialised. "
+                       "Unset DATADOG_TRACING_ENABLED to use OTel.")
+elif TRACING_ENABLED and TRACING_PROVIDER == 'otel':
+    logger.info("APM tracing enabled (provider=opentelemetry, exporter=otlp/http)")
+    if _DD_WANTED:
+        logger.warning("DATADOG_TRACING_ENABLED=true but ddtrace not installed — "
+                       "fell back to OpenTelemetry. Install ddtrace to use Datadog, "
+                       "or unset DATADOG_TRACING_ENABLED to silence this warning.")
+elif _DD_WANTED and _OTEL_WANTED:
+    logger.warning("Both DATADOG_TRACING_ENABLED and OTEL_TRACING_ENABLED set; "
+                   "neither SDK loaded — pick one and install the matching package")
+elif _DD_WANTED:
     logger.warning("DATADOG_TRACING_ENABLED=true but ddtrace not installed — tracing disabled")
+elif _OTEL_WANTED:
+    logger.warning("OTEL_TRACING_ENABLED=true but opentelemetry packages not installed — tracing disabled")
 
 # Add Loki handler if configured (optional - works with any Loki-compatible endpoint)
 try:
@@ -1734,6 +1928,7 @@ class PrimitiveMailMilter(Milter.Base):
             if storage_span:
                 storage_span.set_tag('error', True)
                 storage_span.set_tag('http.status_code', response.status)
+                storage_span.set_tag('error.message', f'HTTP {response.status}')
             return {'success': False, 'error': f'HTTP {response.status}'}
 
     def _call_webhook_for_recipient(self, recipient: str, domain: str,
@@ -1905,6 +2100,7 @@ class PrimitiveMailMilter(Milter.Base):
             ))
             if webhook_span:
                 webhook_span.set_tag('error', True)
+                webhook_span.set_tag('error.message', f'{error_type}: {reason}')
             return {'success': False, 'error': f'{error_type}: {reason}'}
 
         except Exception as e:
@@ -1922,6 +2118,7 @@ class PrimitiveMailMilter(Milter.Base):
             ))
             if webhook_span:
                 webhook_span.set_tag('error', True)
+                webhook_span.set_tag('error.message', f'{type(e).__name__}: {e}')
             return {'success': False, 'error': f'{type(e).__name__}: {e}'}
 
         finally:
@@ -1946,6 +2143,14 @@ def main():
 
     # Register SIGHUP handler for config reload
     signal.signal(signal.SIGHUP, reload_config)
+
+    # Install OTel SIGTERM/SIGINT flush chain after our own signal wiring is
+    # in place. The chain captures whatever handler was bound just before
+    # this call, so flushes survive even if libmilter binds its own at
+    # runmilter() time (those run at C level and would shadow the Python
+    # handlers anyway, but atexit still covers the normal-exit path).
+    if TRACING_PROVIDER == 'otel' and '_install_otel_shutdown_signals' in globals():
+        _install_otel_shutdown_signals()
 
     # Socket configuration
     # Use TCP socket for easier Docker networking

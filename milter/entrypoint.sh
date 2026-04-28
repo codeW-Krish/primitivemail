@@ -133,13 +133,27 @@ done
 chmod 755 /var/spool/postfix/incoming /var/spool/postfix/active /var/spool/postfix/deferred /var/spool/postfix/hold
 chown -R postfix:postfix /var/spool/postfix
 
-# Datadog APM tracing (optional — set DATADOG_TRACING_ENABLED=true to enable)
+# APM tracing — pick one. Setting both is a misconfiguration; ddtrace wins.
+#
+# Datadog (native ddtrace, requires INSTALL_DDTRACE=true at build time):
 if [ "${DATADOG_TRACING_ENABLED:-false}" = "true" ]; then
     export DD_SERVICE="${DD_SERVICE:-milter}"
     export DD_ENV="${DD_ENV:-unknown}"
     export DD_TRACE_AGENT_URL="${DD_TRACE_AGENT_URL:-http://localhost:8126}"
     export DD_TRACE_PROPAGATION_STYLE="${DD_TRACE_PROPAGATION_STYLE:-datadog,tracecontext}"
     echo "Datadog tracing enabled (service=${DD_SERVICE}, env=${DD_ENV})"
+fi
+
+# OpenTelemetry (vanilla OTel SDK, requires INSTALL_OTEL=true at build time).
+# Send to any OTLP/HTTP receiver: Tempo, Alloy, Grafana Cloud, Honeycomb, etc.
+if [ "${OTEL_TRACING_ENABLED:-false}" = "true" ]; then
+    export OTEL_SERVICE_NAME="${OTEL_SERVICE_NAME:-milter}"
+    export OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT:-http://localhost:4318}"
+    # tracecontext + baggage are the W3C-standard propagators; matches what
+    # ddtrace emits when DD_TRACE_PROPAGATION_STYLE includes tracecontext, so
+    # cross-service trace continuity holds regardless of which SDK is active.
+    export OTEL_PROPAGATORS="${OTEL_PROPAGATORS:-tracecontext,baggage}"
+    echo "OpenTelemetry tracing enabled (service=${OTEL_SERVICE_NAME}, endpoint=${OTEL_EXPORTER_OTLP_ENDPOINT})"
 fi
 
 # Start the milter in background (MUST be running before Postfix starts)
