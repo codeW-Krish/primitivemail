@@ -156,9 +156,26 @@ if [ "${OTEL_TRACING_ENABLED:-false}" = "true" ]; then
     echo "OpenTelemetry tracing enabled (service=${OTEL_SERVICE_NAME}, endpoint=${OTEL_EXPORTER_OTLP_ENDPOINT})"
 fi
 
-# Start the milter in background (MUST be running before Postfix starts)
+# Start the milter in background (MUST be running before Postfix starts).
+# When OTel is active, wrap the launch under `opentelemetry-instrument` so
+# all installed auto-instrumentations (urllib3, botocore, logging,
+# dnspython — see Dockerfile) attach to the process. ddtrace activates
+# its own auto-instrumentation via import, so its branch needs no wrapper.
 echo "Starting milter..."
-/opt/mx-box/primitivemail_milter.py &
+if [ "${OTEL_TRACING_ENABLED:-false}" = "true" ] && command -v opentelemetry-instrument >/dev/null 2>&1; then
+    opentelemetry-instrument python3 /opt/mx-box/primitivemail_milter.py &
+elif [ "${OTEL_TRACING_ENABLED:-false}" = "true" ]; then
+    # Asked for OTel but the wrapper isn't installed. The SDK can still
+    # init in-process from manual span calls, but auto-instrumentation
+    # (urllib3, botocore, logging, dnspython) won't attach — flag the
+    # silent fidelity loss so an operator sees it and can rebuild.
+    echo "WARNING: OTEL_TRACING_ENABLED=true but opentelemetry-instrument not found." 1>&2
+    echo "WARNING: Auto-instrumentation will NOT attach; only manual spans will be emitted." 1>&2
+    echo "WARNING: Rebuild the image with --build-arg INSTALL_OTEL=true to install opentelemetry-distro." 1>&2
+    /opt/mx-box/primitivemail_milter.py &
+else
+    /opt/mx-box/primitivemail_milter.py &
+fi
 MILTER_PID=$!
 
 # Wait for milter to be ready (check if socket is listening)
