@@ -2468,5 +2468,263 @@ class TestEndToEndConfigFile:
             pm.SPAMHAUS_DNSBL_DOMAIN = saved_dnsbl
 
 
+class TestHappyEyeballs:
+    """Tests for the RFC 8305 outbound connect.
+
+    The race itself is exercised end-to-end with fake sockets + a fake
+    ``select.select``; the interleave helper is tested as a pure function.
+    """
+
+    # ---- interleave helper ---------------------------------------------------
+
+    @staticmethod
+    def _ai(family, addr):
+        # Shape of getaddrinfo() tuples: (family, type, proto, canon, sa)
+        import socket as _s
+        return (family, _s.SOCK_STREAM, 0, '', addr)
+
+    def test_interleave_empty(self):
+        assert pm._interleave_he_addrs([]) == []
+
+    def test_interleave_v4_only_preserves_order(self):
+        import socket as _s
+        addrs = [self._ai(_s.AF_INET, ('1.1.1.1', 443)),
+                 self._ai(_s.AF_INET, ('2.2.2.2', 443))]
+        assert pm._interleave_he_addrs(addrs) == addrs
+
+    def test_interleave_v6_only_preserves_order(self):
+        import socket as _s
+        addrs = [self._ai(_s.AF_INET6, ('::1', 443, 0, 0)),
+                 self._ai(_s.AF_INET6, ('::2', 443, 0, 0))]
+        assert pm._interleave_he_addrs(addrs) == addrs
+
+    def test_interleave_alternates_v6_first(self):
+        import socket as _s
+        v6a = self._ai(_s.AF_INET6, ('::1', 443, 0, 0))
+        v6b = self._ai(_s.AF_INET6, ('::2', 443, 0, 0))
+        v4a = self._ai(_s.AF_INET, ('1.1.1.1', 443))
+        v4b = self._ai(_s.AF_INET, ('2.2.2.2', 443))
+        assert pm._interleave_he_addrs([v6a, v4a, v6b, v4b]) == [v6a, v4a, v6b, v4b]
+        # Order also valid when getaddrinfo returns one family first
+        assert pm._interleave_he_addrs([v4a, v4b, v6a, v6b]) == [v6a, v4a, v6b, v4b]
+
+    def test_interleave_unequal_lengths(self):
+        import socket as _s
+        v6 = [self._ai(_s.AF_INET6, ('::1', 443, 0, 0)),
+              self._ai(_s.AF_INET6, ('::2', 443, 0, 0)),
+              self._ai(_s.AF_INET6, ('::3', 443, 0, 0))]
+        v4 = [self._ai(_s.AF_INET, ('1.1.1.1', 443))]
+        out = pm._interleave_he_addrs(v6 + v4)
+        assert out == [v6[0], v4[0], v6[1], v6[2]]
+
+    # ---- _happy_eyeballs_connect end-to-end with fakes -----------------------
+
+    class _FakeSock:
+        """Minimal socket double — covers the surface _happy_eyeballs_connect uses."""
+        def __init__(self, family, *, connect_rc=0, so_error=0):
+            import errno
+            self.family = family
+            # connect_rc: 0 = succeeds inline; EINPROGRESS = becomes
+            # ready later; other = immediate failure
+            self._connect_rc = connect_rc
+            self._so_error = so_error
+            self._fd = id(self) & 0xFFFF
+            self.closed = False
+            self.blocking = True
+            self.timeout_val = -1  # sentinel: unset
+            self.bound_to = None
+
+        def setblocking(self, b): self.blocking = bool(b)
+        def bind(self, a): self.bound_to = a
+        def setsockopt(self, *a): pass
+        def connect_ex(self, sa): return self._connect_rc
+        def getsockopt(self, level, name): return self._so_error
+        def settimeout(self, t): self.timeout_val = t
+        def close(self): self.closed = True
+        def fileno(self): return self._fd
+
+    def _patch_socket_layer(self, monkeypatch, addrs, sock_factory, select_results):
+        """Wire pm.socket.getaddrinfo, pm.socket.socket, pm.select.select to fakes.
+
+        select_results is a list of (r, w, x) tuples returned in order on
+        successive select.select calls.
+        """
+        monkeypatch.setattr(
+            pm.socket, 'getaddrinfo',
+            lambda host, port, **kw: addrs)
+        monkeypatch.setattr(pm.socket, 'socket', sock_factory)
+        select_iter = iter(select_results)
+        monkeypatch.setattr(
+            pm.select, 'select',
+            lambda r, w, x, t: next(select_iter, ([], [], [])))
+
+    def test_he_v4_only_immediate_success(self, monkeypatch):
+        import socket as _s
+        v4_addr = self._ai(_s.AF_INET, ('1.1.1.1', 443))
+        sock = self._FakeSock(_s.AF_INET, connect_rc=0)
+
+        def factory(family, socktype, proto):
+            return sock
+
+        # connect_ex returned 0 — winner picked in the same loop pass via
+        # select. select sees the socket already in the writable set.
+        self._patch_socket_layer(
+            monkeypatch, [v4_addr], factory,
+            select_results=[([], [sock], [])])
+
+        s, family, attempts = pm._happy_eyeballs_connect(
+            'example.com', 443, timeout=5.0, delay_ms=250)
+        assert s is sock
+        assert family == 'ipv4'
+        assert attempts == 1
+        assert sock.blocking is True
+        assert sock.closed is False
+
+    def test_he_v6_blackhole_v4_wins(self, monkeypatch):
+        """v6 attempt hangs (no select event); after stagger v4 starts;
+        v4 becomes writable; v4 is returned, v6 is closed."""
+        import socket as _s
+        import errno
+        v6_addr = self._ai(_s.AF_INET6, ('::1', 443, 0, 0))
+        v4_addr = self._ai(_s.AF_INET, ('1.1.1.1', 443))
+        sockets_made = []
+
+        def factory(family, socktype, proto):
+            s = self._FakeSock(
+                family,
+                connect_rc=errno.EINPROGRESS,
+                so_error=0,
+            )
+            sockets_made.append(s)
+            return s
+
+        # delay_ms=0 reduces this test to a pure winner-selection case:
+        # both attempts start in the same loop pass, select reports v4
+        # ready, v4 wins, v6 is closed. The stagger-arithmetic path
+        # (delay_ms > 0; second attempt deferred until first stalls) is
+        # covered by `test_he_stagger_starts_v4_after_v6_stalls` below.
+        def fake_select(r, w, x, t):
+            # sockets_made[0] = v6, sockets_made[1] = v4
+            v4_sock = sockets_made[1] if len(sockets_made) > 1 else None
+            return ([], [v4_sock] if v4_sock else [], [])
+
+        monkeypatch.setattr(
+            pm.socket, 'getaddrinfo',
+            lambda host, port, **kw: [v6_addr, v4_addr])
+        monkeypatch.setattr(pm.socket, 'socket', factory)
+        monkeypatch.setattr(pm.select, 'select', fake_select)
+
+        s, family, attempts = pm._happy_eyeballs_connect(
+            'example.com', 443, timeout=5.0, delay_ms=0)
+        assert family == 'ipv4'
+        assert attempts == 2
+        # The v6 loser must be closed.
+        assert sockets_made[0].closed is True
+        # The v4 winner must NOT be closed.
+        assert sockets_made[1].closed is False
+        assert s is sockets_made[1]
+
+    def test_he_stagger_starts_v4_after_v6_stalls(self, monkeypatch):
+        """v6 starts but never reports ready; after the stagger elapses the
+        loop launches v4; v4 wins. Verifies the `next_start_at` timing
+        actually defers the second attempt rather than launching both in
+        the same pass."""
+        import socket as _s
+        import errno
+        import time as _time
+        v6_addr = self._ai(_s.AF_INET6, ('::1', 443, 0, 0))
+        v4_addr = self._ai(_s.AF_INET, ('1.1.1.1', 443))
+        sockets_made = []
+
+        def factory(family, socktype, proto):
+            s = self._FakeSock(
+                family, connect_rc=errno.EINPROGRESS, so_error=0)
+            sockets_made.append(s)
+            return s
+
+        # The mocked select actually sleeps wait_for so real monotonic
+        # advances and the next-start_at gate trips. While only v6 is in
+        # flight, return nothing ready (v6 is blackholed). Once v4 has
+        # been started too, return v4 writable.
+        def fake_select(r, w, x, t):
+            if t > 0:
+                _time.sleep(t)
+            v6_only = (len(sockets_made) == 1)
+            if v6_only:
+                return ([], [], [])
+            return ([], [sockets_made[1]], [])
+
+        monkeypatch.setattr(
+            pm.socket, 'getaddrinfo',
+            lambda host, port, **kw: [v6_addr, v4_addr])
+        monkeypatch.setattr(pm.socket, 'socket', factory)
+        monkeypatch.setattr(pm.select, 'select', fake_select)
+
+        # 10 ms stagger keeps the test fast (~10–20 ms) while still
+        # exercising the arithmetic gate that defers v4.
+        t0 = _time.monotonic()
+        sock, family, attempts = pm._happy_eyeballs_connect(
+            'example.com', 443, timeout=1.0, delay_ms=10)
+        elapsed = _time.monotonic() - t0
+
+        assert attempts == 2
+        assert family == 'ipv4'
+        assert sockets_made[0].closed is True
+        assert sockets_made[1].closed is False
+        assert sock is sockets_made[1]
+        # v4 was launched ONLY after the stagger elapsed, so the helper
+        # must have spent at least one stagger period before returning.
+        # Allow a small floor below the configured 10 ms to absorb
+        # monotonic-clock granularity on slower runners.
+        assert elapsed >= 0.005, f"expected ≥ ~stagger delay, got {elapsed:.4f}s"
+
+    def test_he_all_fail_raises_last_error(self, monkeypatch):
+        import socket as _s
+        import errno
+        v4_addr = self._ai(_s.AF_INET, ('1.1.1.1', 443))
+        sock = self._FakeSock(
+            _s.AF_INET,
+            connect_rc=errno.EINPROGRESS,
+            so_error=errno.EHOSTUNREACH,
+        )
+        self._patch_socket_layer(
+            monkeypatch, [v4_addr], lambda *a: sock,
+            select_results=[([], [sock], [])])
+
+        with pytest.raises(OSError) as exc:
+            pm._happy_eyeballs_connect(
+                'example.com', 443, timeout=5.0, delay_ms=250)
+        assert exc.value.errno == errno.EHOSTUNREACH
+        assert sock.closed is True
+
+    def test_he_overall_timeout_closes_in_flight(self, monkeypatch):
+        import socket as _s
+        import errno
+        v6_addr = self._ai(_s.AF_INET6, ('::1', 443, 0, 0))
+        sock = self._FakeSock(_s.AF_INET6, connect_rc=errno.EINPROGRESS)
+
+        def factory(*a):
+            return sock
+
+        # select never reports the socket ready; the overall timeout fires.
+        self._patch_socket_layer(
+            monkeypatch, [v6_addr], factory,
+            select_results=[([], [], [])] * 100)
+
+        with pytest.raises(_s.timeout):
+            pm._happy_eyeballs_connect(
+                'example.com', 443, timeout=0.05, delay_ms=250)
+        assert sock.closed is True
+
+    def test_he_gaierror_propagates(self, monkeypatch):
+        import socket as _s
+        def boom(*a, **kw):
+            raise _s.gaierror(-2, 'Name or service not known')
+        monkeypatch.setattr(pm.socket, 'getaddrinfo', boom)
+        with pytest.raises(_s.gaierror):
+            pm._happy_eyeballs_connect(
+                'no-such-host.invalid', 443, timeout=5.0)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

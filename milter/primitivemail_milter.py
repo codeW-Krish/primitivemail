@@ -18,8 +18,11 @@ import sys
 import re
 import json
 import base64
+import errno
 import logging
+import select
 import signal
+import socket
 import time
 import hashlib
 import ipaddress
@@ -150,8 +153,10 @@ try:
     HTTP_CONNECT_DURATION = Histogram(
         'milter_outbound_connect_seconds',
         'TCP+TLS handshake time on outbound HTTP (only recorded for fresh '
-        'connections; reused pooled connections are excluded by definition)',
-        ['host', 'scheme'],
+        'connections; reused pooled connections are excluded by definition). '
+        'The `family` label reports which side of the Happy Eyeballs race '
+        'won (ipv4 / ipv6).',
+        ['host', 'scheme', 'family'],
         buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10],
     )
     HTTP_TTFB_DURATION = Histogram(
@@ -175,8 +180,8 @@ try:
         'milter_outbound_new_connections_total',
         'Count of fresh TCP+TLS connections opened (i.e. pool misses). '
         'Compare against milter_outbound_requests_total to derive pool '
-        'reuse rate.',
-        ['host', 'scheme'],
+        'reuse rate. The `family` label reports the Happy Eyeballs winner.',
+        ['host', 'scheme', 'family'],
     )
     HTTP_REQUESTS_TOTAL = Counter(
         'milter_outbound_requests_total',
@@ -497,7 +502,7 @@ logger = logging.getLogger(__name__)
 for _h in handlers:
     _h.addFilter(_TraceIdFilter())
 
-# Outbound HTTP timing instrumentation
+# Outbound HTTP timing instrumentation + Happy Eyeballs (RFC 8305) connect
 # ----------------------------------------------------------------------------
 # We split the previously-opaque "webhook latency" measurement into three
 # stages so we can answer "where did the time go?" under concurrency:
@@ -511,32 +516,220 @@ for _h in handlers:
 # This is the original motivation for moving off urllib.request: we can
 # subclass urllib3's connection class to time connect() in place, while
 # the ttfb/body split is taken at each call site via preload_content=False.
-class _TimingHTTPSConnection(urllib3.connection.HTTPSConnection):
-    """HTTPS connection that records its handshake duration on connect()."""
+#
+# The same subclass is also the natural seam for RFC 8305 / RFC 6555 Happy
+# Eyeballs: dual-stack hosts where one stack is unreachable (an AAAA record
+# resolves but TCP SYNs to that IPv6 address get silently dropped, for
+# example) otherwise impose the full OS SYN-retry budget on every fresh
+# connection. Overriding _new_conn lets us race v6 + v4 with a small
+# stagger and take whichever wins.
+
+def _interleave_he_addrs(addrs):
+    """RFC 8305 §4: alternate families, IPv6 first, preserving each family's
+    own returned priority order within its slot."""
+    v6 = [a for a in addrs if a[0] == socket.AF_INET6]
+    v4 = [a for a in addrs if a[0] == socket.AF_INET]
+    out = []
+    for i in range(max(len(v6), len(v4))):
+        if i < len(v6):
+            out.append(v6[i])
+        if i < len(v4):
+            out.append(v4[i])
+    return out
+
+
+def _happy_eyeballs_connect(host, port, *, timeout, source_address=None,
+                            socket_options=None, delay_ms=None):
+    """Race IPv6 + IPv4 connect attempts per RFC 8305.
+
+    Returns ``(sock, family, attempts)`` — a connected blocking socket with
+    no timeout applied (caller's per-request read timeout will be set by
+    urllib3 after this returns), the winning family as ``'ipv6'`` /
+    ``'ipv4'`` (``'unknown'`` if neither), and the count of distinct
+    addresses that were actually attempted (≥1).
+
+    Raises ``socket.timeout`` on overall-deadline expiry, the underlying
+    ``socket.gaierror`` from name resolution, or the last per-attempt
+    ``OSError`` if every address failed before the deadline.
+
+    The stagger ``delay_ms`` is the per-address inter-attempt gap (default
+    from ``MILTER_OUTBOUND_HAPPY_EYEBALLS_DELAY_MS``). The overall race is
+    bounded by ``timeout``.
+    """
+    delay = (delay_ms if delay_ms is not None
+             else _HAPPY_EYEBALLS_DELAY_MS) / 1000.0
+    deadline = time.monotonic() + max(0.0, float(timeout))
+
+    addrs = _interleave_he_addrs(
+        socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    )
+    if not addrs:
+        raise OSError(errno.EAFNOSUPPORT,
+                      f"no addresses for {host}:{port}")
+
+    in_flight = {}   # sock -> family int
+    last_err = None
+    attempts = 0
+    next_idx = 0
+    next_start_at = time.monotonic()
+
+    try:
+        while True:
+            now = time.monotonic()
+
+            # Start any addresses whose stagger has elapsed. Multiple may
+            # come due in one pass on the first iteration when delay is
+            # zero, or when select returned faster than the stagger.
+            while (next_idx < len(addrs)
+                   and now >= next_start_at
+                   and now < deadline):
+                family, socktype, proto, _canon, sa = addrs[next_idx]
+                try:
+                    s = socket.socket(family, socktype, proto)
+                except OSError as e:
+                    last_err = e
+                    next_idx += 1
+                    continue
+                s.setblocking(False)
+                if source_address:
+                    try:
+                        s.bind(source_address)
+                    except OSError as e:
+                        s.close()
+                        last_err = e
+                        next_idx += 1
+                        continue
+                for opt in (socket_options or ()):
+                    try:
+                        s.setsockopt(*opt)
+                    except OSError:
+                        # Best-effort: a single setsockopt failure
+                        # shouldn't abort the whole race.
+                        pass
+                try:
+                    err = s.connect_ex(sa)
+                except OSError as e:
+                    err = e.errno or errno.EIO
+                if err in (0, errno.EINPROGRESS, errno.EWOULDBLOCK):
+                    in_flight[s] = family
+                    attempts += 1
+                else:
+                    s.close()
+                    # err is always non-zero in this branch: zero / in-progress
+                    # cases are caught by the `if` above.
+                    last_err = OSError(err, os.strerror(err))
+                next_idx += 1
+                next_start_at = now + delay
+                now = time.monotonic()
+
+            if not in_flight and next_idx >= len(addrs):
+                raise last_err or OSError(
+                    "happy-eyeballs: no addresses attempted")
+
+            remaining = deadline - now
+            if remaining <= 0:
+                raise socket.timeout(
+                    f"happy-eyeballs: overall connect timeout {timeout}s "
+                    f"expired (in_flight={len(in_flight)}, "
+                    f"remaining_addrs={len(addrs) - next_idx})")
+
+            if next_idx < len(addrs):
+                until_next = next_start_at - now
+                wait_for = max(0.0, min(remaining, until_next))
+            else:
+                wait_for = remaining
+
+            socks = list(in_flight)
+            # On BSD socket semantics a connecting socket reports
+            # write-ready on SYN-ACK and exceptional on connect failure.
+            try:
+                _, w_ready, x_ready = select.select(
+                    [], socks, socks, wait_for)
+            except (OSError, ValueError):
+                # ValueError: select on a closed fd (shouldn't happen
+                # here but be defensive). OSError: EINTR. Re-walk on next
+                # iteration; closed-fd entries will get cleaned in the
+                # winner path or in finally.
+                continue
+
+            for s in set(w_ready) | set(x_ready):
+                if s not in in_flight:
+                    continue
+                err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                family = in_flight.pop(s)
+                if err == 0:
+                    # Winner. Close every loser before returning.
+                    for other in in_flight:
+                        other.close()
+                    in_flight.clear()
+                    s.setblocking(True)
+                    s.settimeout(None)
+                    family_str = ('ipv6' if family == socket.AF_INET6
+                                  else 'ipv4' if family == socket.AF_INET
+                                  else 'unknown')
+                    return s, family_str, attempts
+                s.close()
+                last_err = OSError(err, os.strerror(err))
+    finally:
+        for s in in_flight:
+            s.close()
+
+
+class _HappyEyeballsMixin:
+    """Hook urllib3 connection's TCP setup through ``_happy_eyeballs_connect``.
+
+    Subclasses set ``_he_scheme`` for metric tagging. Sub-classes also see
+    ``self._he_family`` and ``self._he_attempts`` populated after
+    ``_new_conn`` returns; both are read by the timing wrapper in
+    ``connect()`` to label the connect-duration histogram by family.
+    """
+
+    _he_scheme: str = 'unknown'
+
+    def _new_conn(self) -> socket.socket:
+        host = self._dns_host.strip('[]')
+        timeout = self.timeout
+        if not isinstance(timeout, (int, float)):
+            # urllib3 sometimes leaves a sentinel here; fall back to the
+            # configured cap rather than running unbounded.
+            timeout = _OUTBOUND_CONNECT_TIMEOUT_SEC
+        sock, family, attempts = _happy_eyeballs_connect(
+            host, self.port,
+            timeout=float(timeout),
+            source_address=self.source_address,
+            socket_options=self.socket_options,
+        )
+        self._he_family = family
+        self._he_attempts = attempts
+        return sock
 
     def connect(self):
         t0 = time.monotonic()
         super().connect()
         elapsed = time.monotonic() - t0
         host = self.host
+        family = getattr(self, '_he_family', 'unknown')
+        scheme = self._he_scheme
         record_metrics(lambda: (
-            HTTP_CONNECT_DURATION.labels(host=host, scheme='https').observe(elapsed),
-            HTTP_CONNECTIONS_NEW.labels(host=host, scheme='https').inc(),
+            HTTP_CONNECT_DURATION.labels(
+                host=host, scheme=scheme, family=family).observe(elapsed),
+            HTTP_CONNECTIONS_NEW.labels(
+                host=host, scheme=scheme, family=family).inc(),
         ))
 
 
-class _TimingHTTPConnection(urllib3.connection.HTTPConnection):
-    """HTTP connection that records its TCP-only connect duration."""
+class _TimingHTTPSConnection(_HappyEyeballsMixin,
+                             urllib3.connection.HTTPSConnection):
+    """HTTPS connection: Happy Eyeballs connect + handshake timing."""
 
-    def connect(self):
-        t0 = time.monotonic()
-        super().connect()
-        elapsed = time.monotonic() - t0
-        host = self.host
-        record_metrics(lambda: (
-            HTTP_CONNECT_DURATION.labels(host=host, scheme='http').observe(elapsed),
-            HTTP_CONNECTIONS_NEW.labels(host=host, scheme='http').inc(),
-        ))
+    _he_scheme = 'https'
+
+
+class _TimingHTTPConnection(_HappyEyeballsMixin,
+                            urllib3.connection.HTTPConnection):
+    """HTTP connection: Happy Eyeballs connect + connect timing."""
+
+    _he_scheme = 'http'
 
 
 class _TimingHTTPSConnectionPool(urllib3.HTTPSConnectionPool):
@@ -595,6 +788,42 @@ def _coerce_pool_maxsize(value, source: str = '') -> int:
     return _coerce_positive_int(
         value, default=50,
         name=f"outbound_http_pool_maxsize (from {source or 'config'})")
+
+
+def _coerce_positive_float(value, *, default: float, name: str,
+                           minimum: float = 0.0) -> float:
+    """Validate a float input with a safe fallback. Mirrors _coerce_positive_int
+    but accepts fractional values (e.g. sub-second connect timeouts)."""
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        logger.warning(
+            f"{name}={value!r} is not a number; using default {default}")
+        return default
+    if n <= minimum:
+        logger.warning(
+            f"{name}={value!r} must be > {minimum}; using default {default}")
+        return default
+    return n
+
+
+# Happy Eyeballs tunables (RFC 8305). Resolved once at startup — restart the
+# milter to change. Defaults follow the RFC's "250 ms stagger" guidance and a
+# conservative 5 s overall cap; in dual-stack-with-one-blackholed-leg
+# environments these turn a multi-tens-of-seconds connect into a sub-second
+# one because the v4 attempt starts 250 ms after the v6 attempt and lands
+# almost immediately.
+_HAPPY_EYEBALLS_DELAY_MS = _coerce_positive_int(
+    os.environ.get('MILTER_OUTBOUND_HAPPY_EYEBALLS_DELAY_MS', '250'),
+    default=250,
+    name='MILTER_OUTBOUND_HAPPY_EYEBALLS_DELAY_MS',
+    minimum=0,
+)
+_OUTBOUND_CONNECT_TIMEOUT_SEC = _coerce_positive_float(
+    os.environ.get('MILTER_OUTBOUND_CONNECT_TIMEOUT_SEC', '5'),
+    default=5.0,
+    name='MILTER_OUTBOUND_CONNECT_TIMEOUT_SEC',
+)
 
 
 def _build_http_pool(maxsize: int) -> urllib3.PoolManager:
@@ -1937,7 +2166,8 @@ class PrimitiveMailMilter(Milter.Base):
             url,
             body=raw_bytes,
             headers=headers,
-            timeout=urllib3.Timeout(connect=15.0, read=15.0),
+            timeout=urllib3.Timeout(
+                connect=_OUTBOUND_CONNECT_TIMEOUT_SEC, read=15.0),
             preload_content=False,
         )
         t_headers = time.monotonic()
@@ -2041,12 +2271,18 @@ class PrimitiveMailMilter(Milter.Base):
             # read. The connect-time histogram lives one level deeper, on
             # the timing-aware HTTPSConnection subclass.
             t_send = time.monotonic()
+            # connect bound comes from the Happy Eyeballs knob — with HE in
+            # place the race is the primary mechanism and the timeout is just
+            # the cliff. read bound stays per-call (larger payloads get more
+            # time waiting for the remote to process the body).
             response = _HTTP.request(
                 'POST',
                 cfg.webhook_url,
                 body=json.dumps(payload).encode('utf-8'),
                 headers=webhook_headers,
-                timeout=urllib3.Timeout(connect=float(timeout), read=float(timeout)),
+                timeout=urllib3.Timeout(
+                    connect=_OUTBOUND_CONNECT_TIMEOUT_SEC,
+                    read=float(timeout)),
                 preload_content=False,
             )
             t_headers = time.monotonic()

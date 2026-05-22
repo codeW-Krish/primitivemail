@@ -108,6 +108,21 @@ PrimitiveMail works fine on AWS for its stated use case. Two things to know:
 - **Attach an Elastic IP before publishing any address.** A claimed `*.primitive.email` subdomain is anchored to the instance's current public IPv4. Instance stop/start without an Elastic IP rotates the public IP and silently detaches the subdomain; a new install on the new IP gets a different name.
 - **EC2 and Lightsail block outbound TCP 25 by default.** This does not affect inbound mail (PrimitiveMail is inbound-only by design), so the receive pipeline works out of the box. It matters only if you later want to send from the same box: AWS requires a [port 25 removal request](https://aws.amazon.com/premiumsupport/knowledge-center/ec2-port-25-throttle/), or you use a relay.
 
+## Outbound webhook connect (Happy Eyeballs)
+
+Webhook POSTs use [RFC 8305](https://datatracker.ietf.org/doc/html/rfc8305) Happy Eyeballs for the TCP connect: IPv6 and IPv4 attempts race in parallel with a small stagger, the first to complete wins, and the rest are cancelled. This avoids the multi-tens-of-seconds connect tail that occurs on dual-stack hosts where one family is reachable in DNS but silently unreachable at the network layer (a common CDN/anycast failure mode).
+
+Two env vars tune the race:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MILTER_OUTBOUND_HAPPY_EYEBALLS_DELAY_MS` | `250` | Per-address stagger before starting the next attempt (RFC 8305 §8 suggests 250 ms). Set to `0` to start every address in parallel. |
+| `MILTER_OUTBOUND_CONNECT_TIMEOUT_SEC` | `5` | Overall upper bound on the connect race. The whole race fails after this many seconds even if individual attempts are still pending. |
+
+Both are read once at startup; restart the milter to change them.
+
+The Prometheus `milter_outbound_connect_seconds` and `milter_outbound_new_connections_total` series carry a `family={ipv4,ipv6}` label so dashboards can show which side actually answered without having to reverse-engineer it from latency buckets.
+
 ## Agent integration
 
 See [AGENTS.md](./AGENTS.md) for the journal format, file layout, and webhook contract. Full docs at [primitive.dev/docs](https://primitive.dev/docs).
