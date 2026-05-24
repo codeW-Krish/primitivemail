@@ -1224,10 +1224,11 @@ def cmd_emails_replay(args):
         if parsed_status is not None and parsed_status != "complete":
             if not args.force:
                 print(
-                    f"warning: parsed.status is {parsed_status!r}, "
+                    f"error: parsed.status is {parsed_status!r}, "
                     "not 'complete'. Use --force to replay anyway.",
                     file=sys.stderr,
                 )
+                sys.exit(1)
 
     # Read raw .eml
     eml_path = domain_dir / f"{resolved_id}.eml"
@@ -1272,14 +1273,17 @@ def cmd_emails_replay(args):
     )
 
     if args.json:
+        ok = status is not None and 200 <= status < 300
         result = {
-            "ok": status is not None and 200 <= status < 300,
+            "ok": ok,
             "event_id": event_id,
             "id": resolved_id,
             "status_code": status,
             "error": error,
         }
         print(json.dumps(result))
+        if not ok:
+            sys.exit(4)
     else:
         if error:
             print(f"Delivery failed: {error}", file=sys.stderr)

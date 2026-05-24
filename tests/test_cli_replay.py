@@ -61,7 +61,12 @@ def _make_entry(
 
 
 def _make_canonical(
-    id_, *, smtp_from="sender@example.com", smtp_rcpt=None, body_text=None
+    id_,
+    *,
+    smtp_from="sender@example.com",
+    smtp_rcpt=None,
+    body_text=None,
+    parsed_status="complete",
 ):
     """On-disk canonical shape (flat, no ``email`` wrapper)."""
     return {
@@ -80,11 +85,10 @@ def _make_canonical(
             "rcpt_to": smtp_rcpt or ["inbox@ex.com"],
         },
         "auth": {"spf": "pass", "dkim": "pass", "dmarc": "pass"},
-        "parsed": (
-            {"body_text": body_text or "hello world", "status": "complete"}
-            if body_text is not None or True
-            else {}
-        ),
+        "parsed": {
+            "body_text": body_text or "hello world",
+            "status": parsed_status,
+        },
     }
 
 
@@ -454,6 +458,77 @@ class TestReplayJsonOutput:
         assert result["id"] == "20260101T000001Z-aaa11111"
         assert result["status_code"] == 200
         assert "event_id" in result
+
+
+class TestReplayForceGuard:
+    """--force actually blocks (or permits) replay based on parsed status."""
+
+    def test_blocks_incomplete_without_force(self, tmp_path, capsys):
+        """Replay without --force exits 1 when parsed.status is not complete."""
+        eid = "20260101T000001Z-aaa11111"
+        canonical = _make_canonical(eid, parsed_status="failed")
+        entries = [(_make_entry(1, eid, "ex.com"), canonical)]
+        maildata = _seed_maildata(tmp_path, entries)
+        install_dir = _seed_install_dir(tmp_path)
+        code, out, err = _run_cli(
+            maildata,
+            ["emails", "replay", "1"],
+            install_dir=install_dir,
+            capsys=capsys,
+        )
+        assert code == 1, f"expected exit 1, got {code}"
+        assert "not 'complete'" in err, err
+        assert "--force" in err, err
+
+    def test_force_allows_incomplete(self, tmp_path, capsys):
+        """--force permits replay when parsed.status is not complete."""
+        eid = "20260101T000001Z-aaa11111"
+        canonical = _make_canonical(eid, parsed_status="incomplete")
+        entries = [(_make_entry(1, eid, "ex.com"), canonical)]
+        maildata = _seed_maildata(tmp_path, entries)
+        install_dir = _seed_install_dir(tmp_path)
+        mock = _mock_curl(200)
+        with _patch_object(
+            primitive_cli.subprocess, "run", MagicMock(return_value=mock)
+        ):
+            code, out, err = _run_cli(
+                maildata,
+                ["emails", "replay", "1", "--force"],
+                install_dir=install_dir,
+                capsys=capsys,
+            )
+        assert code == 0, f"exit {code}: stderr={err!r}"
+        assert "Delivered" in out, out
+
+
+class TestReplayJsonFailure:
+    """--json on delivery failure exits non-zero so $? checks work."""
+
+    def test_json_failure_exits_4(self, tmp_path, capsys):
+        """--json with HTTP error exits 4 but still prints JSON."""
+        eid = "20260101T000001Z-aaa11111"
+        entries = [
+            (
+                _make_entry(1, eid, "ex.com"),
+                _make_canonical(eid),
+            ),
+        ]
+        maildata = _seed_maildata(tmp_path, entries)
+        install_dir = _seed_install_dir(tmp_path)
+        mock = _mock_curl(500)
+        with _patch_object(
+            primitive_cli.subprocess, "run", MagicMock(return_value=mock)
+        ):
+            code, out, err = _run_cli(
+                maildata,
+                ["emails", "replay", "1", "--json"],
+                install_dir=install_dir,
+                capsys=capsys,
+            )
+        assert code == 4, f"expected exit 4, got {code}"
+        result = json.loads(out.strip())
+        assert result["ok"] is False
+        assert result["status_code"] == 500
 
 
 class TestReplayHttpError:
