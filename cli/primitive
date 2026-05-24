@@ -4,7 +4,16 @@
 import argparse
 import json
 import os
-import pwd
+try:
+    import pwd
+except ImportError:
+    class _PwdStub:
+        def getpwnam(self, name):
+            raise KeyError(name)
+    pwd = _PwdStub()
+import base64
+import hashlib
+import hmac
 import re
 import subprocess
 import sys
@@ -41,12 +50,16 @@ def _invoking_user_home() -> Path:
     SUDO_USER set) fall through to Path.home() unchanged.
     """
     sudo_user = os.environ.get("SUDO_USER")
-    if sudo_user and sudo_user != "root" and os.geteuid() == 0:
+    if sudo_user and sudo_user != "root":
         try:
-            return Path(pwd.getpwnam(sudo_user).pw_dir)
-        except KeyError:
-            # SUDO_USER present but not in /etc/passwd; fall through.
-            pass
+            euid = os.geteuid()
+        except AttributeError:
+            euid = 1000
+        if euid == 0 and pwd is not None:
+            try:
+                return Path(pwd.getpwnam(sudo_user).pw_dir)
+            except KeyError:
+                pass
     return Path.home()
 
 
@@ -902,6 +915,45 @@ def _post_test_email(url, *, max_time=30):
     return status, body
 
 
+def _post_webhook(url, raw_body, sig_header, event_id, timeout=10):
+    """POST a signed webhook payload.
+
+    Uses curl (same transport as _post_test_email). Returns
+    (status_code, response_body, error_message) where error_message is
+    None on a 2xx response and a description otherwise.
+    """
+    try:
+        result = subprocess.run(
+            ["curl", "-s", "-X", "POST", url,
+             "-H", "Content-Type: application/json",
+             "-H", "User-Agent: primitive-webhooks/1",
+             "-H", "X-Webhook-Event: email.received",
+             "-H", f"X-Webhook-Id: {event_id}",
+             "-H", f"Primitive-Signature: {sig_header}",
+             "-d", raw_body,
+             "-w", "\x1e%{http_code}",
+             "--max-time", str(timeout)],
+            capture_output=True, text=True, timeout=timeout + 5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, None, str(exc)
+
+    if result.returncode != 0:
+        return None, None, (
+            f"curl exit {result.returncode}: "
+            f"{result.stderr.strip() or 'network error'}"
+        )
+
+    body, _, status_str = result.stdout.rpartition("\x1e")
+    try:
+        status = int(status_str.strip())
+    except ValueError:
+        return None, None, f"curl returned malformed http_code: {status_str!r}"
+
+    error = None if 200 <= status < 300 else f"HTTP {status}"
+    return status, body, error
+
+
 def cmd_emails_test(args):
     # Doc 08b: --timeout between 5 and 120 inclusive. Reject out-of-range
     # values before any network call (exit 2 per the shared scheme).
@@ -1105,6 +1157,136 @@ def cmd_emails_test(args):
         print(f"  Subject: {subject}")
 
 
+def cmd_emails_replay(args):
+    """Re-deliver a signed webhook for an existing email.
+
+    Resolves the email the same way as ``emails read`` (by canonical id,
+    seq number, or --latest), rebuilds the EmailReceivedEvent payload,
+    signs it with the configured EVENT_WEBHOOK_SECRET, and POSTs it to
+    EVENT_WEBHOOK_URL.
+    """
+    maildata = get_maildata_path(args)
+    if not maildata.exists():
+        print(f"No maildata directory found at {maildata}", file=sys.stderr)
+        sys.exit(1)
+
+    # --latest xor <selector> (mutually exclusive)
+    if args.latest and args.selector is not None:
+        print(
+            "--latest and a positional <selector> are mutually exclusive",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    if not args.latest and args.selector is None:
+        print(
+            "provide a selector (canonical id or seq number) or use --latest",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    try:
+        if args.latest:
+            domain, resolved_id = _resolve_latest(maildata)
+        elif args.prefix:
+            domain, resolved_id = _resolve_id(
+                maildata, args.selector,
+                domain=args.domain, allow_prefix=True,
+            )
+        elif args.selector.isdigit():
+            domain, resolved_id = _resolve_seq(maildata, int(args.selector))
+        else:
+            domain, resolved_id = _resolve_id(
+                maildata, args.selector,
+                domain=args.domain, allow_prefix=False,
+            )
+    except ResolveError as exc:
+        print(exc.message, file=sys.stderr)
+        sys.exit(exc.exit_code)
+
+    domain_dir = maildata / domain
+
+    # Read canonical JSON exactly once, matching cmd_emails_read conventions.
+    canonical_path = domain_dir / f"{resolved_id}.json"
+    if not canonical_path.exists():
+        print(f"canonical json not found: {canonical_path}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        with open(canonical_path, "rb") as fh:
+            canonical_data = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"could not read {canonical_path}: {exc}", file=sys.stderr)
+        sys.exit(5)
+
+    # Warn when the canonical was never fully parsed but still allow replay.
+    parsed = canonical_data.get("parsed")
+    if isinstance(parsed, dict):
+        parsed_status = parsed.get("status")
+        if parsed_status is not None and parsed_status != "complete":
+            if not args.force:
+                print(
+                    f"warning: parsed.status is {parsed_status!r}, "
+                    "not 'complete'. Use --force to replay anyway.",
+                    file=sys.stderr,
+                )
+
+    # Read raw .eml
+    eml_path = domain_dir / f"{resolved_id}.eml"
+    if not eml_path.exists():
+        print(f"raw .eml not found: {eml_path}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        with open(eml_path, "rb") as fh:
+            eml_bytes = fh.read()
+    except OSError as exc:
+        print(f"could not read {eml_path}: {exc}", file=sys.stderr)
+        sys.exit(5)
+
+    # Load webhook config from the install dir's .env
+    install_dir = get_install_path()
+    webhook_config = _load_webhook_config(install_dir)
+    if webhook_config is None:
+        msg = (
+            "Webhook delivery not configured. "
+            "Set EVENT_WEBHOOK_URL and EVENT_WEBHOOK_SECRET in "
+            f"{install_dir / '.env'} and run `primitive restart` first."
+        )
+        print(msg, file=sys.stderr)
+        sys.exit(1)
+
+    # Build and sign the EmailReceivedEvent payload
+    raw_body, sig_header, event_id = _build_and_sign_event(
+        canonical_data, eml_bytes, webhook_config,
+    )
+
+    if args.dry_run:
+        print(f"URL: {webhook_config['url']}")
+        print(f"Primitive-Signature: {sig_header}")
+        print(f"X-Webhook-Id: {event_id}")
+        print("X-Webhook-Event: email.received")
+        print("--- payload ---")
+        print(raw_body)
+        return
+
+    status, resp_body, error = _post_webhook(
+        webhook_config["url"], raw_body, sig_header, event_id,
+    )
+
+    if args.json:
+        result = {
+            "ok": status is not None and 200 <= status < 300,
+            "event_id": event_id,
+            "id": resolved_id,
+            "status_code": status,
+            "error": error,
+        }
+        print(json.dumps(result))
+    else:
+        if error:
+            print(f"Delivery failed: {error}", file=sys.stderr)
+            sys.exit(4)
+        print(f"Delivered (HTTP {status}) for {resolved_id}")
+
+
 def get_install_path():
     """Resolve the primitivemail install directory. Sudo-aware: when
     invoked under `sudo`, resolves against the original user's home
@@ -1112,6 +1294,114 @@ def get_install_path():
     if os.environ.get("PRIMITIVEMAIL_DIR"):
         return Path(os.environ["PRIMITIVEMAIL_DIR"])
     return _invoking_user_home() / "primitivemail"
+
+
+def _load_webhook_config(install_dir):
+    """Load EVENT_WEBHOOK_URL and EVENT_WEBHOOK_SECRET from .env.
+
+    Returns dict with 'url', 'secret', 'endpoint_id' or None if not configured.
+    """
+    env_path = install_dir / ".env"
+    if not env_path.exists():
+        return None
+
+    url = None
+    secret = None
+    try:
+        with open(env_path, "r") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip().strip("\"'")
+                if key == "EVENT_WEBHOOK_URL":
+                    url = value
+                elif key == "EVENT_WEBHOOK_SECRET":
+                    secret = value
+    except OSError:
+        return None
+
+    if not url or not secret:
+        return None
+
+    # Compute endpoint_id matching config.ts logic
+    endpoint_id = hashlib.sha256(f"{url}\n{secret}".encode()).hexdigest()[:16]
+    return {"url": url, "secret": secret, "endpoint_id": endpoint_id}
+
+
+def _build_and_sign_event(canonical_data, eml_bytes, webhook_config, now=None):
+    """Build EmailReceivedEvent from canonical data + raw eml bytes.
+
+    Returns (raw_body_string, signature_header_string, event_id).
+
+    When the SDK is importable, uses its sign_webhook_payload for signing.
+    Falls back to inline HMAC-SHA256 when the SDK is not available.
+    """
+    HAS_SDK = False
+    try:
+        from primitive.webhook import sign_webhook_payload  # type: ignore[import-untyped]
+        HAS_SDK = True
+    except ImportError:
+        pass
+
+    event_id = "evt_" + hashlib.sha256(eml_bytes).hexdigest()[:24]
+    ts = (now or datetime.now(timezone.utc)).isoformat()
+
+    payload = {
+        "id": event_id,
+        "event": "email.received",
+        "version": "2025-01-15",
+        "delivery": {
+            "endpoint_id": webhook_config["endpoint_id"],
+            "attempt": 1,
+            "attempted_at": ts,
+        },
+        "email": {
+            "headers": {
+                "message_id": canonical_data.get("headers", {}).get("message_id"),
+                "subject": canonical_data.get("headers", {}).get("subject"),
+                "from": canonical_data.get("headers", {}).get("from", ""),
+                "to": canonical_data.get("headers", {}).get("to", ""),
+                "date": canonical_data.get("headers", {}).get("date"),
+            },
+            "smtp": canonical_data.get("smtp", {}),
+            "auth": canonical_data.get("auth", {}),
+            "content": {
+                "raw": {
+                    "included": True,
+                    "data": base64.b64encode(eml_bytes).decode(),
+                    "size_bytes": len(eml_bytes),
+                    "sha256": hashlib.sha256(eml_bytes).hexdigest(),
+                    "max_inline_bytes": 262144,
+                },
+                "download": {
+                    "url": None,
+                    "expires_at": None,
+                },
+            },
+            "parsed": canonical_data.get("parsed", {}),
+            "analysis": {},
+        },
+    }
+
+    raw_body = json.dumps(payload, separators=(",", ":"))
+    if HAS_SDK:
+        result = sign_webhook_payload(raw_body, webhook_config["secret"])
+        sig_header = result["header"]
+    else:
+        sig_header = _sign_hmac_sha256(raw_body, webhook_config["secret"])
+
+    return raw_body, sig_header, event_id
+
+
+def _sign_hmac_sha256(raw_body, secret):
+    """Fallback HMAC-SHA256 signing when the Python SDK is not installed."""
+    ts = int(datetime.now(timezone.utc).timestamp())
+    signed = f"{ts}.{raw_body}".encode()
+    sig = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+    return f"t={ts},v1={sig}"
 
 
 def _docker_cmd() -> list:
@@ -1243,6 +1533,32 @@ def _build_parser():
         help="Emit one JSON object on stdout describing the result.",
     )
 
+    p_replay = emails_sub.add_parser(
+        "replay",
+        help="Re-deliver a webhook for an existing email. "
+             "Resolves the email the same way as `emails read` "
+             "and re-POSTs the signed webhook to EVENT_WEBHOOK_URL.",
+    )
+    p_replay.add_argument(
+        "selector", nargs="?", default=None,
+        help="Canonical id, seq number, or short id prefix (requires --prefix). "
+             "Omit when --latest is set.",
+    )
+    p_replay.add_argument("--latest", action="store_true",
+                          help="Replay the most recent email.")
+    p_replay.add_argument("--prefix", action="store_true",
+                          help="Treat selector as an id prefix.")
+    p_replay.add_argument("--dry-run", action="store_true",
+                          help="Build and sign the event but do not POST. "
+                               "Print the signed payload to stdout and exit 0.")
+    p_replay.add_argument("--force", action="store_true",
+                          help="Replay even if parsed.status is not 'complete'. "
+                               "Skips the status check and POSTs regardless.")
+    p_replay.add_argument("--domain", default=None,
+                          help="Disambiguate when the id exists under multiple domains.")
+    p_replay.add_argument("--json", action="store_true",
+                          help="Emit result as a single JSON object on stdout.")
+
     # Hidden compatibility alias for the pre-rename command. Omitting `help=`
     # keeps the descriptive row out of `primitive --help` so agents reading the
     # help surface do not pick it up; the name still resolves as a valid
@@ -1277,6 +1593,8 @@ def main():
             cmd_emails_count(args)
         elif sub == "test":
             cmd_emails_test(args)
+        elif sub == "replay":
+            cmd_emails_replay(args)
         else:
             parser.parse_args(["emails", "--help"])
             sys.exit(1)
