@@ -129,7 +129,7 @@ def _seed_install_dir(
     return install_dir
 
 
-def _run_cli(maildata, argv, *, install_dir=None, capsys=None):
+def _run_cli(maildata, argv, *, install_dir=None, capsys):
     """Invoke primitive_cli.main() with argv; return (exit_code, out, err).
 
     Patches get_install_path when install_dir is provided so the CLI

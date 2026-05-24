@@ -924,16 +924,17 @@ def _post_webhook(url, raw_body, sig_header, event_id, timeout=10):
     """
     try:
         result = subprocess.run(
-            ["curl", "-s", "-X", "POST", url,
+             ["curl", "-sS", "-X", "POST", url,
              "-H", "Content-Type: application/json",
              "-H", "User-Agent: primitive-webhooks/1",
              "-H", "X-Webhook-Event: email.received",
              "-H", f"X-Webhook-Id: {event_id}",
              "-H", f"Primitive-Signature: {sig_header}",
-             "-d", raw_body,
+             "--data-binary", "@-",
              "-w", "\x1e%{http_code}",
              "--max-time", str(timeout)],
             capture_output=True, text=True, timeout=timeout + 5,
+            input=raw_body,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return None, None, str(exc)
@@ -1312,7 +1313,7 @@ def _load_webhook_config(install_dir):
     url = None
     secret = None
     try:
-        with open(env_path, "r") as fh:
+        with open(env_path, "r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
