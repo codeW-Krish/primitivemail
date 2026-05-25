@@ -28,6 +28,8 @@ import hashlib
 import ipaddress
 import uuid
 from pathlib import Path
+import functools
+import copy
 from types import SimpleNamespace
 from typing import Optional, Dict, Any
 import urllib.parse
@@ -991,9 +993,8 @@ class ReloadableConfig:
 _rcfg = ReloadableConfig()
 
 
-def _read_config_file(path: str) -> dict:
-    """Read a JSON config file.  Returns {} if the file does not exist or
-    is not valid JSON (with a warning)."""
+@functools.lru_cache(maxsize=1)
+def _read_config_file_cached(path: str) -> dict:
     try:
         with open(path) as f:
             data = json.load(f)
@@ -1006,6 +1007,12 @@ def _read_config_file(path: str) -> dict:
     except (json.JSONDecodeError, ValueError, OSError) as e:
         logger.warning(f"Failed to read config file {path}: {e}")
         return {}
+
+def _read_config_file(path: str) -> dict:
+    """Read a JSON config file.  Returns {} if the file does not exist or
+    is not valid JSON (with a warning). Cached and cleared on SIGHUP.
+    Returns a copy to prevent accidental mutation of the cached dict."""
+    return copy.deepcopy(_read_config_file_cached(path))
 
 
 def _cfg(file_data: dict, key: str, env_var: str, default=None):
@@ -1196,6 +1203,7 @@ def reload_config(signum=None, frame=None):
     file-only settings.
     """
     logger.info("SIGHUP received - reloading configuration")
+    _read_config_file_cached.cache_clear()
     file_data = _read_config_file(CONFIG_FILE_PATH)
     if not file_data and _initial_file_data:
         logger.warning("Config file is missing or unreadable; "
