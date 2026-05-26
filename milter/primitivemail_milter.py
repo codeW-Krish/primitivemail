@@ -1539,16 +1539,21 @@ class PrimitiveMailMilter(Milter.Base):
             dkim_domains = []
             for name, value in self.headers:
                 if name.lower() == 'dkim-signature':
-                    idx = value.find('d=')
-                    while idx != -1:
-                        if idx == 0 or value[idx-1] in (' ', ';', '\t', '\n', '\r'):
-                            start = idx + 2
-                            end = value.find(';', start)
-                            if end == -1:
-                                end = len(value)
-                            dkim_domains.append(value[start:end].strip().lower())
+                    pos = 0
+                    value_len = len(value)
+                    while pos < value_len:
+                        end = value.find(';', pos)
+                        if end == -1:
+                            end = value_len
+
+                        segment = value[pos:end].strip()
+                        if segment.startswith('d='):
+                            domain = segment[2:].strip().lower()
+                            if domain:
+                                dkim_domains.append(domain)
                             break
-                        idx = value.find('d=', idx + 2)
+
+                        pos = end + 1
 
             return (result, dkim_domains)
         except Exception as e:
