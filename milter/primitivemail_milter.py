@@ -1539,11 +1539,21 @@ class PrimitiveMailMilter(Milter.Base):
             dkim_domains = []
             for name, value in self.headers:
                 if name.lower() == 'dkim-signature':
-                    for part in value.split(';'):
-                        part = part.strip()
-                        if part.startswith('d='):
-                            dkim_domains.append(part[2:].strip().lower())
+                    pos = 0
+                    value_len = len(value)
+                    while pos < value_len:
+                        end = value.find(';', pos)
+                        if end == -1:
+                            end = value_len
+
+                        segment = value[pos:end].strip()
+                        if segment.startswith('d='):
+                            domain = segment[2:].strip().lower()
+                            if domain:
+                                dkim_domains.append(domain)
                             break
+
+                        pos = end + 1
 
             return (result, dkim_domains)
         except Exception as e:
@@ -1815,7 +1825,7 @@ class PrimitiveMailMilter(Milter.Base):
             self.message_id = f"<generated-{hash_hex}@{MESSAGE_ID_DOMAIN}>"
             self.log(f"Generated message_id: {self.message_id}")
 
-        self.log(f"Processing email:")
+        self.log("Processing email:")
         self.log(f"  From: {self.sender}")
         self.log(f"  To: {', '.join(valid_recipients)} ({len(valid_recipients)} recipients)")
         self.log(f"  Subject: {self.subject}")
@@ -1962,7 +1972,7 @@ class PrimitiveMailMilter(Milter.Base):
                 self.log(f"    TEMPFAIL for {rcpt}: {result.get('error', 'unknown')}")
             elif result.get('status') == 'accepted':
                 any_accepted = True
-                self.log(f"    Result: accepted")
+                self.log("    Result: accepted")
             elif result.get('status') == 'reject_permanent':
                 reason = result.get('reason', '')
                 detail = result.get('detail', '')
@@ -2457,7 +2467,7 @@ def main():
     if _initial_file_data:
         logger.info(f"  Config file: {CONFIG_FILE_PATH}")
     else:
-        logger.info(f"  Config: environment variables (no config file)")
+        logger.info("  Config: environment variables (no config file)")
     cfg = _rcfg
     if STANDALONE_MODE:
         logger.info(f"  Mail dir: {MAIL_DIR}")
@@ -2471,7 +2481,7 @@ def main():
     logger.info(f"  Spoof protection: {cfg.spoof_protection}")
     logger.info(f"  Spamhaus DNSBL: {SPAMHAUS_DNSBL_DOMAIN or 'disabled'}")
     logger.info(f"  Metrics: {'enabled' if METRICS_ENABLED else 'disabled'}")
-    logger.info(f"  SIGHUP reload: enabled")
+    logger.info("  SIGHUP reload: enabled")
     logger.info("=" * 60)
 
     # Start background thread to poll active smtpd process count
